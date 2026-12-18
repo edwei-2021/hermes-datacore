@@ -160,6 +160,7 @@ old＝`ABSENT`（`{"__absent__": true}`）；新 payload 移除該欄 → new＝
 | lease 佔用∕崩潰回收∕收尾歸零 | test_lease::test_lease_busy / test_stale_reclaim / test_lease_released_after_ingest |
 | 同進程雙取租約互斥（D3） | test_review_probes::test_same_process_double_lease_is_rejected |
 | 覆核證物收編 D1/D2/D4/D5/D6/D9/D10 | test_review_probes（原 expectedFailure 證物去 decorator） |
+| 專家 harness 殘留 3 支紅燈之書面收口 | docs/REVIEW-RESIDUAL-PROBES.md（前提失效型紅燈＋等價常綠測例對照） |
 | 缺欄 ABSENT（D7）∕重放冪等（D8） | test_review_probes::test_diff_distinguishes_absent_from_null / test_scan_round_id_replay_is_idempotent |
 
 ## 5. 已知未測（誠實清單）
