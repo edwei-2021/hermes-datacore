@@ -19,7 +19,10 @@
    預篩（空清單＝全量無預篩）；沿用判定在域層，本層只保證不缺漏。
 6. **單寫者**：每池一把 writer lease；崩潰自動釋放（pid 死∕逾時）。
 7. **落盤**：`data_dir` 預設 `/mnt/d/h-data/datacore/`；所有連線
-   `busy_timeout=30000`（D 碟 9p 鎖教訓）。
+   `busy_timeout=30000`（D 碟 9p 鎖教訓）；寫入連線 `synchronous=NORMAL`
+   ——耐久性邊界：程序崩潰∕lease 中斷安全；**斷電**可能遺失最後數輪 ingest
+   （池＝可重掃衍生資料，重掃∕看門狗接回；代價是 WSL/9p 上 FULL 每 commit
+   fsync ~0.6s，掃描任務不可用，12-18 實測取捨）。
 
 ## 1. 錯誤正典
 
@@ -68,7 +71,9 @@ datacore 只執行∕彙報。
   → 以 `key` upsert：新进=`inserted`；payload 變=`updated`＋append revision
   （欄位級 diff）；同雜湊=`unchanged`（不碰 revision、不 bump `seen_round`）。
 - `full_round=True`：本批 key 集合外的 live 記錄缺輪 +1，達閘標 `gone_at`
-  （事件記 `marked_gone`）；見到的記錄缺輪歸零。
+  （事件記 `marked_gone`）；見到的記錄缺輪歸零。**再出現＝復活**：任何
+  ingest 見到該 key → `gone_at` 清回 NULL、缺輪歸零（事件 `reappeared`）；
+  已 gone 且未再出現者不重複累加。
 - 回 `{inserted, updated, unchanged, marked_gone, round}`；`round`＝該池單調
   遞增輪號（供看門狗對帳）。
 - `trace_id` 必填非空字串：寫入 revisions∕事件（回溯鏈 L0→L1→L3）。
@@ -88,8 +93,9 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 `{欄: [old, new]}`。
 
 ### 2.7 migrate(name, migrations_dir) -> dict
-目錄內 `NNN_*.sql` 遞增；逐檔套用∕記 `schema_version`；先套到暫存庫驗證
-再上真庫；回 `{from, to}`。池註冊自動帶 base schema（v1）。
+目錄內 `NNN_*.sql`；**只套 NNN＞現行版號者（冪等；崩潰後重跑從中斷點續）**；
+先整套套到備份庫驗證、壞 SQL→`migration_failed` 真庫不動；真庫每檔記版號。
+池註冊自動帶 base schema（v1）；回 `{from, to}`。
 
 ### 2.8 request_deletion(name, reason) -> int
 只寫 `deletion_log(id, pool, reason, status='pending', ts)`；回 id。
@@ -114,17 +120,18 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 | pool_register 全部參數∕撞名∕非法名∕負閘值 | test_registry::test_register_full / test_register_dup / test_register_bad |
 | pool_update∕pool_get∕pool_list | test_registry::test_update_readonly_fields |
 | register_validator＋ingest 驗證失敗整批拒 | test_ingest::test_validator_rejects_batch_atomic |
+| envelope 各违规∕整批零寫入 | test_ingest::test_envelope_reject_atomic |
 | ingest inserted/updated/unchanged 三態 | test_ingest::test_upsert_three_states |
-| ingest full_round=True 缺輪→gone；增量不误標 | test_gone::test_full_round_gone / test_incremental_no_gone |
-| gone_rounds 自訂閘值 | test_gone::test_gone_rounds_custom |
+| full_round 缺輪→gone；增量不误標；到閘不重複累加 | test_gone::test_full_round_gone / test_incremental_no_gone / test_gone_not_double_counted |
+| gone_rounds 自訂閘值∕再出現復活 | test_gone::test_gone_rounds_custom / test_reappear_ungone |
 | revisions 欄位級 diff＋trace_id | test_ingest::test_revision_diff_trace |
 | trace_id 必填 | test_ingest::test_trace_required |
-| freshness 三態∕now 注入 | test_freshness::test_three_states |
-| query SELECT only∕params | test_query::test_select_only |
-| migrate 遞增∕壞 SQL 回滚 | test_migrate::test_migrate_ok / test_migrate_rollback |
+| freshness 三態∕now 注入∕未在册池 | test_query_freshness::test_three_states |
+| query SELECT only∕params∕視圖 v_\<pool\> | test_query_freshness::test_query_select_only / test_view_and_params |
+| migrate 遞增∕冪等∕壞 SQL 整組回滚 | test_migrate::test_migrate_ok / test_migrate_rollback |
 | request_deletion 僅寫 log | test_nodelete::test_request_deletion_only_logs |
-| 無 delete 路徑（靜態掃描） | test_nodelete::test_no_delete_symbols |
-| lease 佔用∕崩潰回收 | test_lease::test_lease_busy / test_stale_reclaim |
+| 無 delete 路徑（符號∕SQL 雙面掃） | test_nodelete::test_no_delete_symbols / test_no_delete_sql_in_source |
+| lease 佔用∕崩潰回收∕收尾歸零 | test_lease::test_lease_busy / test_stale_reclaim / test_lease_released_after_ingest |
 
 ## 5. 已知未測（誠實清單）
 
@@ -132,6 +139,7 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 - D 碟 9p 上的真 I/O 行為（CI∕本地測用 tmp_path 本地碟）。
 - payload 超大記錄（>1MB）的 SQLite 效能∕記憶體。
 - registry.db 損毀復原路徑（只測「拒絕啟動」，不測修復）。
+- 斷電級復原（`synchronous=NORMAL` 下的 SQLite 崩潰庫行為；語意邊界見 §0-7）。
 
 ## 6. 版本
 
