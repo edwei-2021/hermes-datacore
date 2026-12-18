@@ -12,14 +12,15 @@ def _m(d, n, sql):
 def test_migrate_ok(dc, tmp_path):
     dc.pool_register("p", source_url="x", freshness_max_days=99)
     d = tmp_path / "mig"
-    _m(d, "002_add_col.sql", "ALTER TABLE records ADD COLUMN note TEXT;")
-    _m(d, "003_idx.sql", "CREATE INDEX idx_note ON records(note);")
-    assert dc.schema_version("p") == 1
+    # v2 基線＝2；遷移檔單語句、編號從 003 起（覆核 D4：單檔單語句契約）
+    _m(d, "003_add_col.sql", "ALTER TABLE records ADD COLUMN note TEXT;")
+    _m(d, "004_idx.sql", "CREATE INDEX idx_note ON records(note);")
+    assert dc.schema_version("p") == 2
     out = dc.migrate("p", d)
-    assert out == {"from": 1, "to": 3}
-    assert dc.schema_version("p") == 3
+    assert out == {"from": 2, "to": 4}
+    assert dc.schema_version("p") == 4
     # 冪等再跑同目錄：無新檔 → from=to
-    assert dc.migrate("p", d) == {"from": 3, "to": 3}
+    assert dc.migrate("p", d) == {"from": 4, "to": 4}
     # 新欄位可用（注意：v_p 視圖是固定欄清單，遷移新增欄位要查 records）
     dc.ingest("p", [rec("k")], trace_id="t")
     assert dc.query("p", "SELECT note FROM records") == [{"note": None}]
@@ -29,12 +30,47 @@ def test_migrate_rollback(dc, tmp_path):
     dc.pool_register("p", source_url="x", freshness_max_days=99)
     dc.ingest("p", [rec("k")], trace_id="t")
     d = tmp_path / "mig"
-    _m(d, "002_good.sql", "ALTER TABLE records ADD COLUMN note TEXT;")
-    _m(d, "003_bad.sql", "ALTER TABLE nope ADD COLUMN x TEXT;")  # 表不存在
+    _m(d, "003_good.sql", "ALTER TABLE records ADD COLUMN note TEXT;")
+    _m(d, "004_bad.sql", "ALTER TABLE nope ADD COLUMN x TEXT;")  # 表不存在
     with pytest.raises(DatacoreError) as e:
         dc.migrate("p", d)
     assert e.value.code == "migration_failed"
-    # 真庫不動：版號仍 1、壞檔的第一支也沒留痕（整組原子）
-    assert dc.schema_version("p") == 1
+    # 真庫不動：版號仍 2、好檔也沒單邊套用（備份整套驗證失敗→真庫零觸碰）
+    assert dc.schema_version("p") == 2
     cols = {c for c in dc.query("p", "SELECT * FROM records LIMIT 1")[0]}
     assert "note" not in cols
+
+
+def test_migrate_single_statement_contract(dc, tmp_path):
+    """D4：多語句檔在受理閘門就拒（不再依賴 executescript 的自動提交）。"""
+    dc.pool_register("p", source_url="x", freshness_max_days=99)
+    d = tmp_path / "mig"
+    _m(d, "003_two.sql",
+       "ALTER TABLE records ADD COLUMN note TEXT;\nCREATE INDEX ix2 ON records(note);")
+    with pytest.raises(DatacoreError) as e:
+        dc.migrate("p", d)
+    assert e.value.code == "migration_failed"
+    assert dc.schema_version("p") == 2
+
+
+def test_migrate_ledger_immutable(dc, tmp_path):
+    """D4：已套用編號的內容被改過 → 拒（sha 帳本）。"""
+    dc.pool_register("p", source_url="x", freshness_max_days=99)
+    d = tmp_path / "mig"
+    _m(d, "003_a.sql", "ALTER TABLE records ADD COLUMN a TEXT;")
+    assert dc.migrate("p", d) == {"from": 2, "to": 3}
+    _m(d, "003_a.sql", "ALTER TABLE records ADD COLUMN zz TEXT;")  # 偷改已套內容
+    _m(d, "004_b.sql", "ALTER TABLE records ADD COLUMN b TEXT;")
+    with pytest.raises(DatacoreError) as e:
+        dc.migrate("p", d)
+    assert e.value.code == "migration_failed"
+
+
+def test_migrate_duplicate_number(dc, tmp_path):
+    dc.pool_register("p", source_url="x", freshness_max_days=99)
+    d = tmp_path / "mig"
+    _m(d, "003_a.sql", "ALTER TABLE records ADD COLUMN a TEXT;")
+    _m(d, "003_b.sql", "ALTER TABLE records ADD COLUMN b TEXT;")
+    with pytest.raises(DatacoreError) as e:
+        dc.migrate("p", d)
+    assert e.value.code == "migration_failed"

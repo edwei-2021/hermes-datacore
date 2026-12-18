@@ -17,12 +17,21 @@
    datacore 不做阻擋（資訊層不是政策層——阻擋是 L2/L6 的閘門責任）。
 5. **可否沿用＝欄位化**（Ed 11-07）：`prefilter` 清單如實登記該池經過的
    預篩（空清單＝全量無預篩）；沿用判定在域層，本層只保證不缺漏。
-6. **單寫者**：每池一把 writer lease；崩潰自動釋放（pid 死∕逾時）。
+6. **單寫者**：每池一把 writer lease（token＋世代 fencing，§2.9）；
+   崩潰自動釋放（pid 死∕逾時）；同進程不同持有者亦互斥。
 7. **落盤**：`data_dir` 預設 `/mnt/d/h-data/datacore/`；所有連線
-   `busy_timeout=30000`（D 碟 9p 鎖教訓）；寫入連線 `synchronous=NORMAL`
+   `busy_timeout=30000`（D 碟 9p 鎖教訓）；寫入連線**一律顯式**
+   `PRAGMA synchronous=<env HERMES_DATACORE_SYNC，預設 NORMAL>`＋讀回驗證
+   （D9：跳過設定 ≠ NORMAL，新庫預設 FULL——12-18 覆核實 bug）
    ——耐久性邊界：程序崩潰∕lease 中斷安全；**斷電**可能遺失最後數輪 ingest
    （池＝可重掃衍生資料，重掃∕看門狗接回；代價是 WSL/9p 上 FULL 每 commit
    fsync ~0.6s，掃描任務不可用，12-18 實測取捨）。
+8. **遷移受理閘門**（D10，Ed 政策「池只准更新禁刪」涵蓋遷移入口）：遷移檔
+   只准**單條** `CREATE …`（不含 OR REPLACE）或 `ALTER TABLE … ADD [COLUMN]`；
+   DELETE/DROP/TRUNCATE/UPDATE/INSERT 等一律受理即拒（`migration_failed`）。
+9. **稽核正典＝registry.events**；池內 `outbox` 為事件來源、與記錄狀態同
+   交易提交後投影進正典（D1：回滾的交易不留幽靈事件；崩潰窗口投影延遲由
+   開機∕ingest 的 reconcile 追補，`event_id` UNIQUE 保冪等）。
 
 ## 1. 錯誤正典
 
@@ -64,9 +73,13 @@
 `fn(payload) -> None（合法）| 抛 ValueError`。L1 中性：內容語意在域層，
 datacore 只執行∕彙報。
 
-### 2.3 ingest(name, records: list[dict], *, trace_id, full_round=False) -> dict
+### 2.3 ingest(name, records: list[dict], *, trace_id, scan_round_id=None, full_round=False) -> dict
 
 - 原子性：一個交易；任何一筆 `invalid_record` → 整批零寫入後抛錯。
+  驗證含 **JSON 可序列化**（`allow_nan=False`），且全批驗證在**取 lease 之前**
+  （D2：壞批次不觸及租約；交易內異常 → finally 必釋放租約）。
+- `scan_round_id`（D8 冪等鍵）：同 id 重放 → 回傳首次結果＋`replayed:True`，
+  **不推進輪次、不重複計缺輪**；結果與輪次同交易落地（`scan_results` 表）。
 - 逐筆：envelope 驗證（`schemas/envelope.json`）→（若有）域 validator
   → 以 `key` upsert：新进=`inserted`；payload 變=`updated`＋append revision
   （欄位級 diff）；同雜湊=`unchanged`（不碰 revision、不 bump `seen_round`）。
@@ -90,27 +103,40 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 
 ### 2.6 revisions(name, key=None, since=None, limit=100) -> list[dict]
 `{rev, key, ts, diff, trace_id}`，append-only；`diff`＝頂層欄位級
-`{欄: [old, new]}`。
+`{欄: [old, new]}`。**缺欄標記**（D7）：欄位在舊 payload 不存在 →
+old＝`ABSENT`（`{"__absent__": true}`）；新 payload 移除該欄 → new＝`ABSENT`。
+顯式 `null` 與「欄位移除」自此可區分。
 
 ### 2.7 migrate(name, migrations_dir) -> dict
-目錄內 `NNN_*.sql`；**只套 NNN＞現行版號者（冪等；崩潰後重跑從中斷點續）**；
-先整套套到備份庫驗證、壞 SQL→`migration_failed` 真庫不動；真庫每檔記版號。
-池註冊自動帶 base schema（v1）；回 `{from, to}`。
+目錄內 `NNN_*.sql`，**每檔恰好一條語句**（受理閘門，§0-8＋D4）。契約：
+1. 每檔**讀一次、驗證一次、記 sha256**——備份驗證與真庫套用共用同一份
+   字串（D4：檢查∕套用無第二次讀檔，無「中間改檔」窗口）。
+2. 先整套套到備份庫驗證、壞 SQL→`migration_failed` 真庫不動。
+3. 真庫**每檔一個交易**：schema 變更＋`schema_version` 同 transaction
+   （崩潰→整檔回滾，版號不落後 schema）。
+4. `migration_ledger(pool, num, sha)` 帳本：已套用編號的內容被改過 → 拒。
+5. 遷移期間持有該池 writer lease（獨佔寫入）。
+池註冊自動帶 base schema（v2：含 outbox/scan_results/lease token 世代）；
+舊 v1 池由開機 reconcile 冪等升 v2；回 `{from, to}`。基線 v2 起新遷移編號由 003 起。
 
 ### 2.8 request_deletion(name, reason) -> int
 只寫 `deletion_log(id, pool, reason, status='pending', ts)`；回 id。
 **本層無任何路径刪資料**（測例守死：全模組 dir() 掃描無 delete/drop/truncate）。
 
-### 2.9 lease（內部，隨 ingest）
-`writer_lease(pool, pid, ts, heartbeat_ts)` 一列；取得＝空∕pid 死∕heartbeat
-逾 `lease_timeout_s`（預設 1800）才可佔；釋放隨 ingest 返回；崩潰由下个
-取得者回收（`stale_lease_reclaimed` 事件）。
+### 2.9 lease（內部，隨 ingest∕migrate）
+`writer_lease(pool, pid, token, gen, acquired_ts, heartbeat_ts)` 一列。
+- 取得：`BEGIN IMMEDIATE` 內比較交換（D3：兩個取得者無交错窗口，
+  **同 PID 不同 token 亦互斥**）；空∕已釋放(pid=0)∕pid 死∕heartbeat 逾
+  `lease_timeout_s`（預設 1800）才可佔，取到即領新 `token`＋`gen+1`。
+- 釋放：**只認 token＋gen**（拿不回別人的租約）；釋放失敗不外抛（不掩蓋主異常）。
+- 崩潰回收：下个取得者遞增世代接管（`stale_lease_reclaimed` 事件，
+  event_id 含舊 pid 防偽造重置）。
 
 ## 3. 儲存佈局
 
 ```
 <data_dir>/registry.db          # pools, validators_meta, deletion_log, events
-<data_dir>/pools/<name>.db      # records, revisions, meta(round, last_ingest_at), writer_lease, schema_version
+<data_dir>/pools/<name>.db      # records, revisions, meta(round, last_ingest_at), writer_lease(token,gen), outbox, scan_results, schema_version
 ```
 
 ## 4. 測試覆蓋矩陣（介面×參數→測例）
@@ -132,6 +158,9 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 | request_deletion 僅寫 log | test_nodelete::test_request_deletion_only_logs |
 | 無 delete 路徑（符號∕SQL 雙面掃） | test_nodelete::test_no_delete_symbols / test_no_delete_sql_in_source |
 | lease 佔用∕崩潰回收∕收尾歸零 | test_lease::test_lease_busy / test_stale_reclaim / test_lease_released_after_ingest |
+| 同進程雙取租約互斥（D3） | test_review_probes::test_same_process_double_lease_is_rejected |
+| 覆核證物收編 D1/D2/D4/D5/D6/D9/D10 | test_review_probes（原 expectedFailure 證物去 decorator） |
+| 缺欄 ABSENT（D7）∕重放冪等（D8） | test_review_probes::test_diff_distinguishes_absent_from_null / test_scan_round_id_replay_is_idempotent |
 
 ## 5. 已知未測（誠實清單）
 
@@ -143,4 +172,9 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 
 ## 6. 版本
 
-- v0.1（本檔）：介面定稿草案，待 Ed∕外部審查。介面升級只加不改不刪。
+- v0.1：介面定稿草案，待 Ed∕外部審查。介面升級只加不改不刪。
+- v0.2（12-18）：外部覆核 D1–D10 修復落地——新增 `scan_round_id` 冪等鍵、
+  `ABSENT` 缺欄標記、遷移單語句白名單閘門＋sha 帳本、lease token/世代、
+  synchronous 顯式化＋讀回驗證、稽核 outbox 投影、註冊 REGISTERING→READY
+  狀態機（非 READY 對外＝`pool_unknown`）、pool_update 與 register 共用
+  欄位驗證器。base schema v1→v2（舊池開機自動升）。

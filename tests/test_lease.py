@@ -10,8 +10,9 @@ from datacore import DatacoreError
 def _set_lease(dc, pool, pid, heartbeat_ts):
     import sqlite3
     c = sqlite3.connect(dc.pools_dir / f"{pool}.db")
-    c.execute("INSERT OR REPLACE INTO writer_lease VALUES(?,?,?,?)",
-              (pool, pid, heartbeat_ts, heartbeat_ts))
+    # v2 lease：(pool, pid, token, gen, acquired_ts, heartbeat_ts)
+    c.execute("INSERT OR REPLACE INTO writer_lease VALUES(?,?,?,?,?,?)",
+              (pool, pid, "fake-token", 1, heartbeat_ts, heartbeat_ts))
     c.commit()
     c.close()
 
