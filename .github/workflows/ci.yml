@@ -1,0 +1,25 @@
+name: ci
+on:
+  push:
+  pull_request:
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: Install (package must be importable after a clean install)
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e ".[dev]"
+      - name: Import check
+        run: python -c "import datacore; print(datacore.__version__)"
+      - name: Tests
+        # 護欄：runner 異常拖慢時快速失敗（egressd 2026-12-17 假卡教訓）。
+        timeout-minutes: 10
+        run: python -m pytest tests -q

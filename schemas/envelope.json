@@ -1,0 +1,17 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "hermes-datacore/envelope.json",
+  "title": "datacore 通用記錄殼（envelope）",
+  "description": "ingest 每筆記錄的外殼規格。payload 內容驗證由域層 validator 負責（datacore 中性，不知域名詞）。",
+  "type": "object",
+  "required": ["key", "payload"],
+  "additionalProperties": false,
+  "properties": {
+    "key":        {"type": "string", "minLength": 1, "description": "自然鍵（永久識別號，例 591 完整掛牌代碼）；同池內 upsert 依據"},
+    "payload":    {"type": "object", "description": "域層記錄本體；datacore 只存 JSON 原文"},
+    "source_url": {"type": "string", "description": "出處（可選但強烈建議；交付回溯用）"},
+    "fetched_at": {"type": "integer", "description": "擷取時間 epoch 秒；未填由 ingest 補当下時間"},
+    "lat":        {"type": "number", "minimum": -90,  "maximum": 90},
+    "lng":        {"type": "number", "minimum": -180, "maximum": 180}
+  }
+}
