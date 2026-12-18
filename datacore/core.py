@@ -130,17 +130,28 @@ def _pid_alive(pid: int) -> bool:
 MARKER_ESCAPE = "__present_marker_escaped__"
 
 
-def _enc_side(present: bool, value):
-    """diff 單側序列化（SPEC §2.6，覆核 R6-D7）。
+def _is_dangerous(value) -> bool:
+    """值與兩種保留表示同形時，直接序列化會產生歧義：
+    ①恰等於缺欄標記 {"__absent__": true}；②恰為轉義形＝單一鍵
+    __present_marker_escaped__ 的物件（否則它與「被轉義的標記」同形，
+    覆核 R7 反例）。其餘值一律安全。"""
+    return isinstance(value, dict) and (
+        value == ABSENT or set(value) == {MARKER_ESCAPE})
 
-    缺欄 → ABSENT 標記；在欄 → 值本身。**唯一例外**：值恰好等於
-    ABSENT 標記（``{"__absent__": true}``）時，以
-    ``{"__present_marker_escaped__": <原值>}`` 轉義包住——使「值在」與
-    「欄缺失」在序列化後仍可無歧義區分，移除與還原不會編碼成同一對。
+
+def _enc_side(present: bool, value):
+    """diff 單側序列化（SPEC §2.6，覆核 R6-D7＋R7）。
+
+    缺欄 → ABSENT 標記；在欄 → 值本身；**危險值**（見 _is_dangerous，
+    可判、有限兩形）→ 轉義 {MARKER_ESCAPE: 原值}。
+    **全局單射**：轉義像必為危險形→不會等於任何未轉義值；兩個不同危險值
+    轉義後仍不同。故「兩個不同合法 JSON 值序列化後同形」不可能發生，
+    同時未危險值維持原值序列化（覆核 R5 證物測逐字錨定的
+    [{"__absent__": true}, null] 形不受影響）。
     """
     if not present:
         return ABSENT
-    if isinstance(value, dict) and value == ABSENT:
+    if _is_dangerous(value):
         return {MARKER_ESCAPE: value}
     return value
 

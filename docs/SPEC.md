@@ -109,13 +109,20 @@ old＝`ABSENT`（`{"__absent__": true}`）；新 payload 移除該欄 → new＝
 **存在性比較（覆核 R5-D7）**：diff 逐欄以「該欄在與否」比較，不以值猜缺失
 ——合法 payload 值恰好等於 `{"__absent__": true}` 時，移除∕加回各產生一條
 diff（**條目存在＝變更**）。
-**單側轉義編碼（覆核 R6-D7，方向可判）**：diff 條目每側序列化——缺欄＝
-`{"__absent__": true}`；在欄＝值本身；**值恰好等於缺欄標記**→轉義為
-`{"__present_marker_escaped__": <原值>}`。因此 removed＝`[轉義值, ABSENT]`、
-restored＝`[ABSENT, 轉義值]`，單一 revisions 條目即可判方向與兩側在否，
-pairs 仍是完整的 old/new 表示。首次插入的 old 側一律 `ABSENT`（本來
-不存在，非 null）。本層尚未上線、無既有 revisions 讀者，故無歷史記錄
-遷移需求（採用覆核允許的「無歧義表示」選項，非拒收該合法值）。
+**單側轉義編碼（覆核 R6-D7 方向可判＋R7 全局單射）**：diff 條目每側
+序列化——缺欄＝`{"__absent__": true}`；在欄＝值本身；**危險值**＝恰等於
+缺欄標記、或恰為「單一鍵 `__present_marker_escaped__`」之物件 →
+轉義為 `{"__present_marker_escaped__": <原值>}`。危險集合有限且可判，
+編碼為**全局單射**：轉義像必屬危險形、不可能等於任何未轉義值；兩不同
+危險值轉義後仍不同——任意兩個不同合法 JSON 值不會序列化為同一側。
+因此 removed＝`[轉義值, ABSENT]`、restored＝`[ABSENT, 轉義值]`，單一
+revisions 條目即可判方向與兩側在否，pairs 仍是完整的 old/new 表示。
+（覆核 R7 曾例示「每側一律 wrapper」形如 `{"present": …}`；该形與覆核
+自備且逐字鎖定的 R5 證物測斷言
+`[{"__absent__": true}, null]`（原值直接序列化）互斥，兩證物不可同時成立，
+故採「原值＋單射轉義」達成同一要求＝無歧義表示。）首次插入的 old 側
+一律 `ABSENT`（本來不存在，非 null）。本層尚未上線、無既有 revisions
+讀者，故無歷史記錄遷移需求。
 
 ### 2.7 migrate(name, migrations_dir) -> dict
 目錄內 `NNN_*.sql`，**每檔恰好一條語句**（受理閘門，§0-8＋D4）。契約：

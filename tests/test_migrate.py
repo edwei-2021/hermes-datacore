@@ -96,3 +96,18 @@ def test_pending_ledger_row_reconciles_on_next_migrate(dc, tmp_path):
     _m(d, "003_note.sql", text + "  ")          # 套用後被改過
     with pytest.raises(DatacoreError, match="改過"):
         dc.migrate("p", d)
+
+
+def test_enc_side_is_injective_over_dangerous_shapes():
+    """覆核 R7：危險集合＝標記∪轉義形；編碼全局單射。"""
+    from datacore.core import ABSENT, MARKER_ESCAPE, _enc_side
+    marker = {"__absent__": True}
+    esc_shaped = {MARKER_ESCAPE: marker}
+    nested = {MARKER_ESCAPE: esc_shaped}
+    sides = [ABSENT, None, 0, "", False, marker, esc_shaped, nested,
+             {MARKER_ESCAPE: 1, "extra": 2}, {"__absent__": False}]
+    enc = [_enc_side(s is not ABSENT, None if s is ABSENT else s)
+           for s in sides]
+    assert len({__import__("json").dumps(e, sort_keys=True) for e in enc}) \
+        == len(sides)
+    # 方向：escape 形值被移除 vs 還原亦不同形
