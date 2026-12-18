@@ -108,10 +108,14 @@ old＝`ABSENT`（`{"__absent__": true}`）；新 payload 移除該欄 → new＝
 顯式 `null` 與「欄位移除」自此可區分。
 **存在性比較（覆核 R5-D7）**：diff 逐欄以「該欄在與否」比較，不以值猜缺失
 ——合法 payload 值恰好等於 `{"__absent__": true}` 時，移除∕加回各產生一條
-diff（**條目存在＝變更**為正典判準；該情境下條目可能呈兩個相同 marker，
-不得以「兩側相等」判為未變更）。首次插入的 old 側一律 `ABSENT`（本來
-不存在，非 null）。本層尚未上線、無既有 revisions 讀者，故無歷史記錄遷移
-需求。
+diff（**條目存在＝變更**）。
+**單側轉義編碼（覆核 R6-D7，方向可判）**：diff 條目每側序列化——缺欄＝
+`{"__absent__": true}`；在欄＝值本身；**值恰好等於缺欄標記**→轉義為
+`{"__present_marker_escaped__": <原值>}`。因此 removed＝`[轉義值, ABSENT]`、
+restored＝`[ABSENT, 轉義值]`，單一 revisions 條目即可判方向與兩側在否，
+pairs 仍是完整的 old/new 表示。首次插入的 old 側一律 `ABSENT`（本來
+不存在，非 null）。本層尚未上線、無既有 revisions 讀者，故無歷史記錄
+遷移需求（採用覆核允許的「無歧義表示」選項，非拒收該合法值）。
 
 ### 2.7 migrate(name, migrations_dir) -> dict
 目錄內 `NNN_*.sql`，**每檔恰好一條語句**（受理閘門，§0-8＋D4）。契約：

@@ -127,6 +127,24 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
+MARKER_ESCAPE = "__present_marker_escaped__"
+
+
+def _enc_side(present: bool, value):
+    """diff 單側序列化（SPEC §2.6，覆核 R6-D7）。
+
+    缺欄 → ABSENT 標記；在欄 → 值本身。**唯一例外**：值恰好等於
+    ABSENT 標記（``{"__absent__": true}``）時，以
+    ``{"__present_marker_escaped__": <原值>}`` 轉義包住——使「值在」與
+    「欄缺失」在序列化後仍可無歧義區分，移除與還原不會編碼成同一對。
+    """
+    if not present:
+        return ABSENT
+    if isinstance(value, dict) and value == ABSENT:
+        return {MARKER_ESCAPE: value}
+    return value
+
+
 def _diff(old: dict, new: dict) -> dict:
     """頂層欄位級 diff：{欄: [old, new]}（SPEC §2.6）。
 
@@ -134,16 +152,18 @@ def _diff(old: dict, new: dict) -> dict:
     顯式 null 與「欄位移除」自此可區分。
     覆核 R5-D7：**以「存在性」逐欄比較**，不比值判缺失——合法 payload 值
     恰好等於 {"__absent__": true} 時，移除∕加回仍各產生一條 diff（條目
-    存在＝變更）；兩側皆缺失不產生條目。本層尚未上線、無既有 diff 讀者，
-    故無需遷移舊記錄（SPEC §2.6）。
+    存在＝變更）；兩側皆缺失不產生條目。
+    覆核 R6-D7：單側序列化走 _enc_side（等於標記的值一律轉義），**方向
+    可判**：removed＝[轉義值, ABSENT]，restored＝[ABSENT, 轉義值]。
+    本層尚未上線、無既有 diff 讀者，故無需遷移舊記錄（SPEC §2.6）。
     """
     out = {}
     for k in set(old) | set(new):
         o_present = k in old
         n_present = k in new
         if o_present != n_present or old.get(k) != new.get(k):
-            out[k] = [old[k] if o_present else ABSENT,
-                      new[k] if n_present else ABSENT]
+            out[k] = [_enc_side(o_present, old.get(k)),
+                      _enc_side(n_present, new.get(k))]
     return out
 
 
@@ -589,7 +609,8 @@ class Datacore:
                                       (key, now, json.dumps(
                                           # 覆核 R5-D7：首次插入的 old 側＝ABSENT
                                           # （欄位本來不存在），不是 null。
-                                          {k: [ABSENT, v]
+                                          # R6-D7：新側走同一轉義編碼。
+                                          {k: [ABSENT, _enc_side(True, v)]
                                            for k, v in payload.items()},
                                           ensure_ascii=False, default=str),
                                        trace_id))
