@@ -132,13 +132,18 @@ def _diff(old: dict, new: dict) -> dict:
 
     D7：舊值欄不存在 → ABSENT sentinel；新值欄不存在 → ABSENT。
     顯式 null 與「欄位移除」自此可區分。
+    覆核 R5-D7：**以「存在性」逐欄比較**，不比值判缺失——合法 payload 值
+    恰好等於 {"__absent__": true} 時，移除∕加回仍各產生一條 diff（條目
+    存在＝變更）；兩側皆缺失不產生條目。本層尚未上線、無既有 diff 讀者，
+    故無需遷移舊記錄（SPEC §2.6）。
     """
     out = {}
     for k in set(old) | set(new):
-        o = old[k] if k in old else ABSENT
-        n = new[k] if k in new else ABSENT
-        if o != n:
-            out[k] = [o, n]
+        o_present = k in old
+        n_present = k in new
+        if o_present != n_present or old.get(k) != new.get(k):
+            out[k] = [old[k] if o_present else ABSENT,
+                      new[k] if n_present else ABSENT]
     return out
 
 
@@ -582,8 +587,12 @@ class Datacore:
                             c.execute("INSERT INTO revisions(key,ts,diff,trace_id) "
                                       "VALUES(?,?,?,?)",
                                       (key, now, json.dumps(
-                                          {k: [None, v] for k, v in payload.items()},
-                                          ensure_ascii=False, default=str), trace_id))
+                                          # 覆核 R5-D7：首次插入的 old 側＝ABSENT
+                                          # （欄位本來不存在），不是 null。
+                                          {k: [ABSENT, v]
+                                           for k, v in payload.items()},
+                                          ensure_ascii=False, default=str),
+                                       trace_id))
                             counts["inserted"] += 1
                         elif old["payload_hash"] == phash:
                             counts["unchanged"] += 1
@@ -806,8 +815,12 @@ class Datacore:
             for num, fname, _sql, sha in todo:
                 if num in ledger and ledger[num] != sha:
                     raise DatacoreError("migration_failed",
-                                        f"{fname}: 已套用過的編號內容被改過")
-            migs = [t for t in todo if t[0] > frm and t[0] not in ledger]
+                                        f"{fname}: 已套用∕待套用的編號內容被改過")
+            # 覆核 R5-MIG-1：帳本**先於**套用（durable pre-application hash）。
+            # 有帳本列但版本未跟上＝pending：hash 相符→續套（自我對帳），
+            # 不符→上層tamper檢查已拒。write_ledger=False 表示待補套。
+            migs = [(num, fname, sql, sha, num not in ledger)
+                    for num, fname, sql, sha in todo if num > frm]
             if migs:
                 token, gen = self._lease_acquire(name)  # 遷移也要exclusive
                 # 備份庫整套驗證（同一份 sql 字串，不再讀檔）
@@ -817,7 +830,7 @@ class Datacore:
                 src.backup(dst)
                 src.close()
                 try:
-                    for num, fname, sql, _sha in migs:
+                    for num, fname, sql, _sha, _wl in migs:
                         try:
                             dst.execute(sql)
                         except sqlite3.Error as e:
@@ -826,7 +839,18 @@ class Datacore:
                     dst.close()
                     tmp.unlink(missing_ok=True)
                 # 真庫：schema＋版本號同一交易（崩潰→整檔回滾，版本不落後）
-                for num, fname, sql, sha in migs:
+                for num, fname, sql, sha, write_ledger in migs:
+                    if write_ledger:
+                        # 帳本寫入在前：失敗→真庫未被觸及、版本不動（R5-MIG-1）
+                        rc = _conn(self.reg_path)
+                        try:
+                            rc.execute("BEGIN IMMEDIATE")
+                            rc.execute("INSERT OR REPLACE INTO migration_ledger"
+                                       "(pool,num,sha,applied_at) VALUES(?,?,?,?)",
+                                       (name, num, sha, int(time.time())))
+                            rc.execute("COMMIT")
+                        finally:
+                            rc.close()
                     try:
                         c.execute("BEGIN IMMEDIATE")
                         c.execute(sql)
@@ -835,18 +859,9 @@ class Datacore:
                     except sqlite3.Error as e:
                         c.rollback()
                         raise DatacoreError("migration_failed", f"{fname}: {e}")
-                    rc = _conn(self.reg_path)
-                    try:
-                        rc.execute("BEGIN IMMEDIATE")
-                        rc.execute("INSERT OR REPLACE INTO migration_ledger"
-                                   "(pool,num,sha,applied_at) VALUES(?,?,?,?)",
-                                   (name, num, sha, int(time.time())))
-                        rc.execute("COMMIT")
-                    finally:
-                        rc.close()
             to = migs[-1][0] if migs else frm
             self._event(name, "migration_applied", frm=frm, to=to,
-                        files=[fname for _n, fname, _s, _h in migs])
+                        files=[m[1] for m in migs])
             return {"from": frm, "to": to}
         finally:
             c.close()

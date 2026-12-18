@@ -26,7 +26,9 @@ def test_revision_diff_trace(dc):
     dc.ingest("p", [rec("k", payload={"a": 9, "b": 2})], trace_id="t2", now=2000.0)
     revs = dc.revisions("p", key="k")
     assert [r["trace_id"] for r in revs] == ["t1", "t2"]
-    assert revs[0]["diff"] == {"a": [None, 1], "b": [None, 2]}  # 初始全欄
+    # 覆核 R5-D7：首次插入 old 側＝ABSENT（欄位本來不存在≠null）
+    assert revs[0]["diff"] == {
+        "a": [{"__absent__": True}, 1], "b": [{"__absent__": True}, 2]}
     assert revs[1]["diff"] == {"a": [1, 9]}                      # 只記變更欄
     # since 過濾（注入時間戳後為確定值：ts>1500 只剩 t2）
     assert [r["trace_id"] for r in dc.revisions("p", since=1500.0)] == ["t2"]

@@ -106,6 +106,12 @@ payload 為不透明 JSON，展平屬域層；視圖只提供整理好的關聯�
 `{欄: [old, new]}`。**缺欄標記**（D7）：欄位在舊 payload 不存在 →
 old＝`ABSENT`（`{"__absent__": true}`）；新 payload 移除該欄 → new＝`ABSENT`。
 顯式 `null` 與「欄位移除」自此可區分。
+**存在性比較（覆核 R5-D7）**：diff 逐欄以「該欄在與否」比較，不以值猜缺失
+——合法 payload 值恰好等於 `{"__absent__": true}` 時，移除∕加回各產生一條
+diff（**條目存在＝變更**為正典判準；該情境下條目可能呈兩個相同 marker，
+不得以「兩側相等」判為未變更）。首次插入的 old 側一律 `ABSENT`（本來
+不存在，非 null）。本層尚未上線、無既有 revisions 讀者，故無歷史記錄遷移
+需求。
 
 ### 2.7 migrate(name, migrations_dir) -> dict
 目錄內 `NNN_*.sql`，**每檔恰好一條語句**（受理閘門，§0-8＋D4）。契約：
@@ -114,7 +120,11 @@ old＝`ABSENT`（`{"__absent__": true}`）；新 payload 移除該欄 → new＝
 2. 先整套套到備份庫驗證、壞 SQL→`migration_failed` 真庫不動。
 3. 真庫**每檔一個交易**：schema 變更＋`schema_version` 同 transaction
    （崩潰→整檔回滾，版號不落後 schema）。
-4. `migration_ledger(pool, num, sha)` 帳本：已套用編號的內容被改過 → 拒。
+4. `migration_ledger(pool, num, sha)` 帳本（覆核 R5-MIG-1：**帳本先於套用**
+   ——每檔先持久記 sha，再動真庫；帳本寫入失敗→真庫未被觸及、版號不動，
+   schema∕版號∕hash 不變性不被破壞。有帳本列但版號未跟上＝pending：
+   下次 migrate 對 sha 後補套（自我對帳）；sha 不符（套用前∕後被改過）
+   → 一律拒，留待人工。已套用編號的內容被改過 → 拒。）
 5. 遷移期間持有該池 writer lease（獨佔寫入）。
 池註冊自動帶 base schema（v2：含 outbox/scan_results/lease token 世代）；
 舊 v1 池由開機 reconcile 冪等升 v2；回 `{from, to}`。基線 v2 起新遷移編號由 003 起。

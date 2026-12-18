@@ -74,3 +74,25 @@ def test_migrate_duplicate_number(dc, tmp_path):
     with pytest.raises(DatacoreError) as e:
         dc.migrate("p", d)
     assert e.value.code == "migration_failed"
+
+
+def test_pending_ledger_row_reconciles_on_next_migrate(dc, tmp_path):
+    """覆核 R5-MIG-1：帳本寫入後、套用前崩潰＝pending。
+    下次 migrate 對 sha 後補套；套用後被改過仍一律拒。"""
+    import hashlib
+    import sqlite3
+    dc.pool_register("p", source_url="x", freshness_max_days=99)
+    d = tmp_path / "mig"
+    text = "ALTER TABLE records ADD COLUMN note TEXT;"
+    _m(d, "003_note.sql", text)
+    sha = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    with sqlite3.connect(dc.reg_path) as c:
+        c.execute("INSERT INTO migration_ledger(pool,num,sha,applied_at) "
+                  "VALUES('p',3,?,0)", (sha,))
+        c.commit()
+    assert dc.schema_version("p") == 2          # pending：版號未跟上
+    assert dc.migrate("p", d) == {"from": 2, "to": 3}   # 補套
+    assert dc.schema_version("p") == 3
+    _m(d, "003_note.sql", text + "  ")          # 套用後被改過
+    with pytest.raises(DatacoreError, match="改過"):
+        dc.migrate("p", d)
